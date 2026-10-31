@@ -13,7 +13,7 @@
 #
 # ==============================================
 
-SCRIPT_VERSION=v1.5.6
+SCRIPT_VERSION=v1.5.6.1
 
 # --- Strict Mode & Globals ---
 set -euo pipefail
@@ -1107,6 +1107,12 @@ _start_app_task() {
     fi
 }
 
+_get_running_services() {
+    local app_dir="$1" compose_file
+    compose_file=$(find_compose_file "$app_dir") || return 0
+    $SUDO_CMD docker compose -f "$compose_file" ps --services --status=running 2>/dev/null | tr '\n' ' '
+}
+
 _stop_app_task() {
     local app_name="$1" app_dir="$2"
     log "Stopping $app_name..."
@@ -1856,6 +1862,7 @@ volume_smart_backup_main() {
             log "Processing application group: ${app_name}"
 
             local app_dir=${app_dir_map[$app_name]}
+            local running_services; running_services=$(_get_running_services "$app_dir")
             _stop_app_task "$app_name" "$app_dir"
             local -a vols_to_backup; read -r -a vols_to_backup <<< "${app_volumes_map[$app_name]}"
             echo "   -> Backing up ${#vols_to_backup[@]} volume(s)..."
@@ -1870,7 +1877,11 @@ volume_smart_backup_main() {
                 echo "      - Backing up ${C_CYAN}${volume}${C_RESET}..."
                 execute_and_log $SUDO_CMD docker run --rm -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
             done
-            _start_app_task "$app_name" "$app_dir"
+            if [[ -n "${running_services// /}" ]]; then
+                _start_app_task "$app_name" "$app_dir" "$running_services"
+            else
+                log "No services were running for '$app_name' before backup. Not starting."
+            fi
             echo -e "${C_GREEN}Finished processing ${app_name}.${C_RESET}"
         done
     fi
@@ -2339,6 +2350,7 @@ quick_backup_handler() {
     for app_name in "${!app_volumes_map[@]}"; do
         echo -e "Processing stack: ${C_CYAN}${app_name}${C_RESET}"
         local app_dir=${app_dir_map[$app_name]}
+        local running_services; running_services=$(_get_running_services "$app_dir")
         
         _stop_app_task "$app_name" "$app_dir"
         
@@ -2350,7 +2362,9 @@ quick_backup_handler() {
             $SUDO_CMD docker run --rm -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
         done
         
-        _start_app_task "$app_name" "$app_dir"
+        if [[ -n "${running_services// /}" ]]; then
+            _start_app_task "$app_name" "$app_dir" "$running_services"
+        fi
     done
 
     # For Standalone Volumes
