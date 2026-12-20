@@ -13,7 +13,7 @@
 #
 # ==============================================
 
-SCRIPT_VERSION=v1.5.6.1
+SCRIPT_VERSION=v1.5.7
 
 # --- Strict Mode & Globals ---
 set -euo pipefail
@@ -1658,7 +1658,21 @@ ensure_explore_image() {
     return 0
 }
 
-run_in_volume() { local volume_name="$1"; shift; $SUDO_CMD docker run --rm -v "${volume_name}:/volume:ro" "${BACKUP_IMAGE}" "$@"; }
+_dtools_cname() {
+    local kind="$1" volume="${2:-}" project name
+    project=$($SUDO_CMD docker volume inspect --format '{{ index .Labels "com.docker.compose.project" }}' "$volume" 2>/dev/null || true)
+    [[ -z "$project" || "$project" == "<no value>" ]] && project="$volume"
+    [[ "$project" =~ ^[0-9a-f]{64}$ ]] && project="${project:0:12}"
+    project=$(printf '%s' "$project" | tr -c 'a-zA-Z0-9_.-' '-')
+    [[ -z "$project" ]] && project="unknown"
+    name="dtools-${kind}-${project:0:100}"
+    if $SUDO_CMD docker container inspect "$name" &>/dev/null; then
+        name="${name}-$$"
+    fi
+    printf '%s' "$name"
+}
+
+run_in_volume() { local volume_name="$1"; shift; $SUDO_CMD docker run --rm --name "$(_dtools_cname volume-check "$volume_name")" -v "${volume_name}:/volume:ro" "${BACKUP_IMAGE}" "$@"; }
 
 volume_checker_inspect() {
     local volume_name="$1"
@@ -1693,6 +1707,7 @@ volume_checker_explore() {
     echo -e "${C_YELLOW}Type ${C_GREEN}'exit' ${C_YELLOW}or press ${C_GREEN}Ctrl+D ${C_YELLOW}to return.${C_RESET}\n"
 
     $SUDO_CMD docker run --rm -it \
+        --name "$(_dtools_cname volume-explorer "$volume_name")" \
         -e TERM="$TERM" \
         -v "${volume_name}:/volume" \
         -v /etc/localtime:/etc/localtime:ro \
@@ -1794,7 +1809,7 @@ _find_project_dir_by_name() {
 
 _is_volume_empty() {
     local volume_name="$1"
-    $SUDO_CMD docker run --rm -v "${volume_name}:/volume:ro" "${BACKUP_IMAGE}" sh -c '[ -z "$(ls -A /volume)" ]' &> /dev/null
+    $SUDO_CMD docker run --rm --name "$(_dtools_cname volume-check "$volume_name")" -v "${volume_name}:/volume:ro" "${BACKUP_IMAGE}" sh -c '[ -z "$(ls -A /volume)" ]' &> /dev/null
 }
 
 volume_smart_backup_main() {
@@ -1875,7 +1890,7 @@ volume_smart_backup_main() {
                 fi
                 
                 echo "      - Backing up ${C_CYAN}${volume}${C_RESET}..."
-                execute_and_log $SUDO_CMD docker run --rm -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
+                execute_and_log $SUDO_CMD docker run --rm --name "$(_dtools_cname backup "$volume")" -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
             done
             if [[ -n "${running_services// /}" ]]; then
                 _start_app_task "$app_name" "$app_dir" "$running_services"
@@ -1898,7 +1913,7 @@ volume_smart_backup_main() {
             fi
 
             echo -e "${C_YELLOW}Backing up standalone volume: ${C_CYAN}${volume}${C_RESET}..."
-            execute_and_log $SUDO_CMD docker run --rm -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
+            execute_and_log $SUDO_CMD docker run --rm --name "$(_dtools_cname backup "$volume")" -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
         done
     fi
 
@@ -2359,7 +2374,7 @@ quick_backup_handler() {
         
         for volume in "${vols_to_backup[@]}"; do
             echo -e "  -> Backing up ${C_GREEN}${volume}${C_RESET}..."
-            $SUDO_CMD docker run --rm -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
+            $SUDO_CMD docker run --rm --name "$(_dtools_cname backup "$volume")" -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
         done
         
         if [[ -n "${running_services// /}" ]]; then
@@ -2370,7 +2385,7 @@ quick_backup_handler() {
     # For Standalone Volumes
     for volume in "${standalone_volumes[@]}"; do
         echo -e "Backing up standalone: ${C_GREEN}${volume}${C_RESET}..."
-        $SUDO_CMD docker run --rm -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
+        $SUDO_CMD docker run --rm --name "$(_dtools_cname backup "$volume")" -v "${volume}:/volume:ro" -v "${backup_dir}:/backup" "${BACKUP_IMAGE}" tar -C /volume --zstd -cf "/backup/${volume}.tar.zst" .
     done
 
     # Check for empty backup directory
@@ -2424,7 +2439,7 @@ _restore_volume_from_tar() {
 
     echo "   -> Importing data..."
     local tar_opts="-xvf"; [[ "$base_name" == *.zst ]] && tar_opts="--zstd -xvf"
-    if execute_and_log $SUDO_CMD docker run --rm -v "${volume_name}:/target" -v "$(dirname "$backup_file"):/backup" "${BACKUP_IMAGE}" tar -C /target ${tar_opts} "/backup/${base_name}"; then
+    if execute_and_log $SUDO_CMD docker run --rm --name "$(_dtools_cname restore "$volume_name")" -v "${volume_name}:/target" -v "$(dirname "$backup_file"):/backup" "${BACKUP_IMAGE}" tar -C /target ${tar_opts} "/backup/${base_name}"; then
         echo -e "   ${C_GREEN}${TICKMARK} Restore for volume ${C_CYAN}${volume_name} ${C_GREEN}completed.${C_RESET}"
     else
         echo -e "   ${C_RED}Restore for volume ${C_CYAN}${volume_name} ${C_RED}FAILED. Check the log for details.${C_RESET}"
